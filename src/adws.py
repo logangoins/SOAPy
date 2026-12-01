@@ -6,11 +6,14 @@ import socket
 import sys
 import time
 from base64 import b64decode
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from copy import copy
 from enum import IntFlag
+from shlex import quote
 from typing import Callable, Self, Type
 from uuid import UUID, uuid4
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 
 from impacket.ldap.ldaptypes import (
     ACCESS_ALLOWED_ACE,
@@ -31,7 +34,10 @@ from .soap_templates import (
     LDAP_PUT_FSTRING,
     LDAP_QUERY_FSTRING,
     LDAP_RENEW_FSTRING,
+    LDAP_ROOT_DSE_FSTRING,
+    LDAP_SELECTION_FSTRING,
     NAMESPACES,
+    SD_FLAGS_CONTROL,
 )
 
 
@@ -326,6 +332,7 @@ class ADWSConnect:
         self._domain = domain
         self._username = username
         self._auth = auth
+        self._schema_attribute_names: tuple[str, ...] | None = None
 
         self._resource: str = resource
         """the connection mode of the client <'Resource', 'ResourceFactory',
@@ -383,6 +390,7 @@ class ADWSConnect:
         # Update self._fqdn BEFORE reconnecting - _create_NNS_from_auth uses
         # self._fqdn to build the NNS/Kerberos target.
         self._fqdn = target_dc
+        self._schema_attribute_names = None
 
         # Open new NMF connection to the referred DC. The old self._nmf will
         # be released to GC when we reassign below.
@@ -461,6 +469,76 @@ class ADWSConnect:
 
     def _iter_response_objects(self, et: ElementTree.Element) -> list[ElementTree.Element]:
         return et.findall(".//ad:value/../..", namespaces=NAMESPACES)
+
+    @staticmethod
+    def _select_attributes(
+        attributes: list[str] | None, exclude_attributes: Collection[str]
+    ) -> list[str] | None:
+        if attributes is None or attributes == ["*"]:
+            return None
+        if not exclude_attributes:
+            return attributes
+        if not attributes or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", attr) for attr in attributes):
+            raise ValueError("Use LDAP attribute names or a single '*' in --filter with --exclude-attribute")
+
+        excluded = {attr.casefold() for attr in exclude_attributes}
+        selected = [attr for attr in attributes if attr.casefold() not in excluded]
+        if not selected:
+            raise ValueError("--exclude-attribute leaves no LDAP attributes to request")
+        return selected
+
+    def _read_schema_attribute_names(self) -> tuple[str, ...]:
+        if self._schema_attribute_names is not None:
+            return self._schema_attribute_names
+
+        resource = self.put_client(self._fqdn, self._domain, self._username, self._auth)
+        try:
+            root_dse = resource._request_with_retries(
+                remoteName=self._fqdn,
+                nmf=resource._nmf,
+                request=LDAP_ROOT_DSE_FSTRING.format(uuid=uuid4(), fqdn=self._fqdn),
+                operation="Get RootDSE",
+            )
+        finally:
+            resource._nmf._sock.close()
+
+        schema_dn = next((
+            (element.findtext("ad:value", namespaces=NAMESPACES) or element.text or "").strip()
+            for element in root_dse.iter()
+            if self._get_tag_name(element).casefold() == "schemanamingcontext"
+        ), "")
+        if not schema_dn:
+            raise ADWSError("ADWS RootDSE did not return schemaNamingContext")
+
+        # Match the default ADWS projection, which uses non-constructed attributes.
+        query = "(&(objectClass=attributeSchema)(!(isDefunct=TRUE))(!(systemFlags:1.2.840.113556.1.4.803:=4)))"
+        schema = self.pull(
+            escape(query), escape(schema_dn), ["lDAPDisplayName"],
+            print_results=False, debug_only=True, include_sd_flags=False,
+        )
+        names: dict[str, str] = {}
+        for element in schema.iter():
+            if self._get_tag_name(element).casefold() == "ldapdisplayname":
+                name = element.findtext("ad:value", namespaces=NAMESPACES)
+                if name:
+                    names.setdefault(name.casefold(), name)
+        if not names:
+            raise ADWSError("ADWS schema lookup did not return any LDAP attribute names")
+
+        self._schema_attribute_names = tuple(names[key] for key in sorted(names))
+        return self._schema_attribute_names
+
+    def _remove_excluded_attributes(
+        self, results: ElementTree.Element, excluded: frozenset[str]
+    ) -> None:
+        if not excluded:
+            return
+
+        data_namespace = f'{{{NAMESPACES["addata"]}}}'
+        for item in self._iter_response_objects(results):
+            for part in list(item):
+                if part.tag.startswith(data_namespace) and self._get_tag_name(part).casefold() in excluded:
+                    item.remove(part)
 
     def _get_object_identity(self, item: ElementTree.Element) -> str | None:
         object_ref = item.find("./ad:objectReferenceProperty/ad:value", namespaces=NAMESPACES)
@@ -656,22 +734,42 @@ class ADWSConnect:
         results: ElementTree.Element,
         page_writer: Callable[[list[ElementTree.Element]], None] | None = None,
         debug_only: bool = False,
+        include_sd_flags: bool = True,
+        excluded: frozenset[str] = frozenset(),
     ) -> None:
         for item in self._iter_response_objects(results):
-            object_dn = self._get_object_distinguished_name(item)
-            if object_dn is None:
+            ranged_attributes = {
+                attr: end
+                for attr, (_, end) in self._extract_ranged_attributes_for_item(item).items()
+                if attr.casefold() not in excluded
+            }
+            if not ranged_attributes:
                 continue
 
-            ranged_attributes = self._extract_ranged_attributes_for_item(item)
-            for attr, (range_low, range_high) in ranged_attributes.items():
+            object_base = self._get_object_distinguished_name(item)
+            object_query = "(objectClass=*)"
+            if object_base is None:
+                # ADWS returns this synthetic reference even with an explicit selection.
+                reference = item.findtext("./ad:objectReferenceProperty/ad:value", namespaces=NAMESPACES)
+                if not reference:
+                    continue
+                try:
+                    guid = UUID(reference)
+                except ValueError:
+                    continue
+                object_base = basedn
+                guid_filter = "".join(f"\\{byte:02x}" for byte in guid.bytes_le)
+                object_query = f"(objectGUID={guid_filter})"
+
+            for attr, range_high in ranged_attributes.items():
                 next_low = range_high + 1
 
                 while True:
                     enum_ctx = self._query_enumeration(
                         remoteName=remoteName,
                         nmf=self._nmf,
-                        query="(objectClass=*)",
-                        basedn=object_dn,
+                        query=object_query,
+                        basedn=object_base,
                         attributes=[attr],
                         range_hints={attr: (next_low, "*")},
                         debug_only=debug_only,
@@ -683,7 +781,10 @@ class ADWSConnect:
                     more_results = True
                     while more_results:
                         et, more_results = self._pull_results(
-                            remoteName=remoteName, nmf=self._nmf, enum_ctx=enum_ctx
+                            remoteName=remoteName,
+                            nmf=self._nmf,
+                            enum_ctx=enum_ctx,
+                            include_sd_flags=include_sd_flags,
                         )
                         page_items = et.findall(".//wsen:Items", namespaces=NAMESPACES)
                         if page_writer is not None and page_items:
@@ -697,7 +798,7 @@ class ADWSConnect:
 
                     message = (
                         "[*] Collecting ADWS ranged data: received "
-                        f"{merged_values} additional {attr} values for {object_dn}"
+                        f"{merged_values} additional {attr} values for {self._get_object_identity(item)}"
                     )
                     if debug_only:
                         logging.debug(message)
@@ -757,7 +858,7 @@ class ADWSConnect:
             "uuid": str(uuid4()),
             "fqdn": remoteName,
             "query": query,
-            "attributes": fAttributes,
+            "selection": LDAP_SELECTION_FSTRING.format(attributes=fAttributes) if fAttributes else "",
             "baseobj": basedn,
         }
 
@@ -774,7 +875,11 @@ class ADWSConnect:
         return enum_ctx.text if enum_ctx is not None else None
 
     def _pull_results(
-        self, remoteName: str, nmf: ms_nmf.NMFConnection, enum_ctx: str
+        self,
+        remoteName: str,
+        nmf: ms_nmf.NMFConnection,
+        enum_ctx: str,
+        include_sd_flags: bool = True,
     ) -> tuple[ElementTree.Element, bool]:
         """pull the results of an enumeration ctx from server.
 
@@ -785,6 +890,7 @@ class ADWSConnect:
             remoteName (str): the fqdn of the server, for soap addressing
             nmf (ms_nmf.NMFConnection): the transport to use
             enum_ctx (str): the enumeration ctx to pull
+            include_sd_flags (bool): Send the SDFlags control with the request.
 
         Returns:
             Tuple(Element, bool): the result, and more to pull
@@ -794,6 +900,7 @@ class ADWSConnect:
             "uuid": str(uuid4()),
             "fqdn": remoteName,
             "enum_ctx": enum_ctx,
+            "controls": SD_FLAGS_CONTROL if include_sd_flags else "",
         }
 
         pull = LDAP_PULL_FSTRING.format(**pull_vars)
@@ -1318,7 +1425,10 @@ class ADWSConnect:
 
     @classmethod
     def print_soapy_data(
-        cls, data_path: str = ".soapy_data", parse_values: bool = False
+        cls,
+        data_path: str = ".soapy_data",
+        parse_values: bool = False,
+        exclude_attributes: Collection[str] = (),
     ) -> tuple[int, int, int]:
         """Render recovered spool pages in SOAPy's BOFHound-compatible format."""
         client = object.__new__(cls)
@@ -1408,6 +1518,9 @@ class ADWSConnect:
         for item in [*recovered.values(), *unidentified]:
             results.append(item)
 
+        client._remove_excluded_attributes(
+            results, frozenset(attr.casefold() for attr in exclude_attributes)
+        )
         printed = client._pretty_print_response(
             results,
             parse_values=parse_values,
@@ -1483,7 +1596,7 @@ class ADWSConnect:
         self,
         query: str,
         basedn: str,
-        attributes: list,
+        attributes: list | None,
         print_incrementally: bool = False,
         parse_values: bool = False,
         data_path: str | None = None,
@@ -1491,6 +1604,9 @@ class ADWSConnect:
         start_sid: str | None = None,
         end_sid: str | None = None,
         debug_only: bool = False,
+        *,
+        include_sd_flags: bool = True,
+        exclude_attributes: Collection[str] = (),
     ) -> ElementTree.Element:
         """Makes an LDAP query using ADWS to the specified server
 
@@ -1505,12 +1621,19 @@ class ADWSConnect:
             start_sid (str): Inclusive lower objectSid bound.
             end_sid (str): Inclusive upper objectSid bound.
             debug_only (bool): Show internal lookup results and progress only at DEBUG level.
+            include_sd_flags (bool): Send the SDFlags control with Pull requests.
+            exclude_attributes: LDAP attribute names to omit from the request.
 
         Returns:
             ElementTree.Element: The soap response as xml
         """
         if self._resource != "Enumeration":
             raise NotImplementedError("Pull is only supported on 'pull' clients")
+
+        excluded = frozenset(attr.casefold() for attr in exclude_attributes)
+        attributes = self._select_attributes(attributes, excluded)
+        if attributes is None and excluded:
+            attributes = self._select_attributes(list(self._read_schema_attribute_names()), excluded)
 
         if debug_only:
             print_results = print_results and logging.getLogger().isEnabledFor(logging.DEBUG)
@@ -1523,6 +1646,9 @@ class ADWSConnect:
 
         query_id = str(uuid4())
         data_file = open(data_path, "a", encoding="utf-8") if data_path is not None else None
+        show_command = "SOAPy --show"
+        if data_path not in (None, ".soapy_data"):
+            show_command += f" --data-file {quote(str(data_path))}"
 
         def write_data(record: dict) -> None:
             if data_file is None:
@@ -1532,6 +1658,17 @@ class ADWSConnect:
             data_file.flush()
 
         def write_pages(page_items: list[ElementTree.Element]) -> None:
+            if data_file is None:
+                return
+            if excluded:
+                filtered_pages = []
+                for page in page_items:
+                    filtered_page = copy(page)
+                    # Copy object containers so stripping attributes cannot change the live results.
+                    filtered_page[:] = [copy(item) for item in page]
+                    self._remove_excluded_attributes(filtered_page, excluded)
+                    filtered_pages.append(filtered_page)
+                page_items = filtered_pages
             write_data(
                 {
                     "type": "page",
@@ -1585,7 +1722,7 @@ class ADWSConnect:
                 )
             elif data_path is not None:
                 collection_message = (
-                    f"[*] Collecting ADWS data into {data_path}; use --show "
+                    f"[*] Collecting ADWS data into {data_path}; run {show_command} "
                     "to print BOFHound-compatible output"
                 )
             else:
@@ -1604,7 +1741,10 @@ class ADWSConnect:
                         last_context_renewal = time.monotonic()
 
                     et, more_results = self._pull_results(
-                        remoteName=self._fqdn, nmf=self._nmf, enum_ctx=enum_ctx
+                        remoteName=self._fqdn,
+                        nmf=self._nmf,
+                        enum_ctx=enum_ctx,
+                        include_sd_flags=include_sd_flags,
                     )
                 except ADWSError as error:
                     if not any(
@@ -1712,7 +1852,10 @@ class ADWSConnect:
                 results=results,
                 page_writer=write_pages,
                 debug_only=debug_only,
+                include_sd_flags=include_sd_flags,
+                excluded=excluded,
             )
+            self._remove_excluded_attributes(results, excluded)
             if print_results:
                 report_progress(
                     f"[*] ADWS data collection complete; printing {collected_objects} "
@@ -1731,7 +1874,7 @@ class ADWSConnect:
             if not print_results and data_path is not None:
                 report_progress(
                     f"[+] ADWS data collection complete: {collected_objects} "
-                    f"objects saved to {data_path}; run SOAPy --show"
+                    f"objects saved to {data_path}; run {show_command}"
                 )
             return results
         except Exception as error:
