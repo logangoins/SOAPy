@@ -7,6 +7,8 @@ from base64 import b64decode, b64encode
 import base64
 import string
 import random
+from functools import partial
+from pathlib import Path
 from uuid import uuid4
 from typing import Optional
 
@@ -651,135 +653,154 @@ def bind_adws(
     return True
 
 
-def run_cli():
-    print(r"""
-  ____   ___    _    ____        
- / ___| / _ \  / \  |  _ \ _   _ 
- \___ \| | | |/ _ \ | |_) | | | |
-  ___) | |_| / ___ \|  __/| |_| |
- |____/ \___/_/   \_\_|    \__, |
-                           |___/ 
-v1.0.0-dev
-@_logangoins
-github.com/jlevere
-""")
-
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        add_help=True,
-        description="Perform AD reconnaissance and post-exploitation through ADWS over SOCKS5",
-    )
-    parser.add_argument(
-        "connection",
-        action="store",
-        nargs="?",
-        default=None,
-        help="domain/username[:password]@<targetName or address>",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Turn DEBUG output ON"
-    )
-    parser.add_argument(
-        "-ts",
-        action="store_true",
-        help="Adds timestamp to every logging output."
-    )
-    parser.add_argument(
-        "-nt", "--nthash",
-        action="store",
-        metavar="nthash",
-        help="Use an NT hash for authentication",
-    )
-    parser.add_argument(
-        "-k",
-        "--kerberos",
-        action="store_true",
-        help="Use Kerberos authentication from the KRB5CCNAME ccache",
+        add_help=False,
+        usage="%(prog)s [CONNECTION] [OPTIONS]",
+        description="SOAPy: Active Directory Web Services (ADWS) Offensive Operations Toolkit",
+        formatter_class=partial(argparse.HelpFormatter, max_help_position=30),
     )
 
-    # Enumeration options
-    enum = parser.add_argument_group('Enumeration')
+    general = parser.add_argument_group("General options")
+    general.add_argument("-h", "--help", action="help", help="Show this help message and exit")
+    general.add_argument("--debug", action="store_true", help="Enable debug logging")
+    general.add_argument("-ts", action="store_true", help="Include timestamps in log messages")
+
+    connection = parser.add_argument_group("Connection and authentication")
+    connection.add_argument(
+        "connection",
+        nargs="?",
+        metavar="CONNECTION",
+        help="domain/username[:password]@HOST",
+    )
+    connection.add_argument("-nt", "--nthash", metavar="HASH", help="Authenticate with an NT hash")
+    connection.add_argument(
+        "-k", "--kerberos", action="store_true",
+        help="Authenticate with the Kerberos credential cache set by KRB5CCNAME",
+    )
+    connection.add_argument("--bind", action="store_true", help="Authenticate and bind to ADWS without running a query")
+
+    enum = parser.add_argument_group("Directory enumeration")
     enum.add_argument("--users", action="store_true", help="Enumerate user objects")
     enum.add_argument("--computers", action="store_true", help="Enumerate computer objects")
     enum.add_argument("--groups", action="store_true", help="Enumerate group objects")
-    enum.add_argument("--constrained", action="store_true", help="Enumerate objects with msds-allowedtodelegateto")
-    enum.add_argument("--unconstrained", action="store_true", help="Enumerate objects with TRUSTED_FOR_DELEGATION")
-    enum.add_argument("--spns", action="store_true", help="Enumerate accounts with servicePrincipalName set")
-    enum.add_argument("--asreproastable", action="store_true", help="Enumerate accounts with DONT_REQ_PREAUTH set")
-    enum.add_argument("--admins", action="store_true", help="Enumerate high privilege accounts")
-    enum.add_argument("--rbcds", action="store_true", help="Enumerate accounts with msDs-AllowedToActOnBehalfOfOtherIdentity set")
-    enum.add_argument("-q", "--query", action="store", metavar="query", help="Raw query to execute on the target")
-    enum.add_argument("-f", "--filter", action="store", metavar="attr,attr,...", help="Attributes to select, comma separated")
-    enum.add_argument("-dn", "--distinguishedname", action="store", metavar="distinguishedname", help="The root object's distinguishedName for the query")
-    enum.add_argument("-p", "--parse", action="store_true", help="Parse attributes to human readable format")
+    enum.add_argument("--admins", action="store_true", help="Enumerate users with adminCount set to 1")
+    enum.add_argument("--spns", action="store_true", help="Enumerate enabled user accounts with service principal names")
     enum.add_argument(
-        "--start-sid",
-        metavar="SID",
-        help="Inclusive starting object SID for an enumeration range",
+        "--asreproastable", action="store_true",
+        help="Enumerate enabled accounts with Kerberos preauthentication disabled",
     )
-    enum.add_argument(
-        "--end-sid",
-        metavar="SID",
-        help="Inclusive ending object SID for an enumeration range",
+    enum.add_argument("--constrained", action="store_true", help="Enumerate objects configured for constrained delegation")
+    enum.add_argument("--unconstrained", action="store_true", help="Enumerate objects trusted for unconstrained delegation")
+    enum.add_argument("--rbcds", action="store_true", help="Enumerate objects configured for resource-based delegation")
+
+    query = parser.add_argument_group("LDAP query and scope")
+    query.add_argument("-q", "--query", metavar="FILTER", help="Run a custom LDAP filter")
+    query.add_argument("-dn", "--distinguishedname", metavar="DN", help="Set the base distinguished name for the query")
+    query.add_argument("-f", "--filter", metavar="ATTRS", help="Select LDAP attributes by name (default: all)")
+    query.add_argument("--start-sid", metavar="SID", help="Inclusive first SID (requires --end-sid)")
+    query.add_argument("--end-sid", metavar="SID", help="Inclusive last SID (requires --start-sid)")
+    query.add_argument(
+        "--no-sdflags", action="store_true",
+        help="Omit the SDFlags control from ADWS Pull requests",
     )
-    enum.add_argument("--bind", action="store_true", help="Authenticate and bind to ADWS without running a query")
-    enum.add_argument(
-        "--show",
-        action="store_true",
-        help="Print .soapy_data in SOAPy's BOFHound-compatible LDAP format",
+    query.add_argument(
+        "--exclude-attribute", action="append", default=[], metavar="ATTR",
+        help="Exclude an LDAP attribute from requests or hide it with --show (repeatable)",
     )
 
-    # Writing options
-    writing = parser.add_argument_group('Writing')
-    writing.add_argument("--rbcd", action="store", metavar="ACTION", help="RBCD action: add, remove")
-    writing.add_argument("--rbcd-source", action="store", metavar="SOURCE", help="Source account to allow for RBCD")
-    writing.add_argument("--rbcd-target", action="store", metavar="TARGET", help="Target account to modify for RBCD")
-    writing.add_argument("--spn", action="store", metavar="value", help='Write servicePrincipalName value (use --remove to delete)')
-    writing.add_argument("--asrep", action="store_true", help="Write DONT_REQ_PREAUTH flag (asrep roastable)")
-    writing.add_argument("--account", action="store", metavar="account", help="Account to perform operations on")
-    writing.add_argument("--remove", action="store_true", help="Remove attribute value based on operation")
+    output = parser.add_argument_group("Results and export")
+    output.add_argument("-p", "--parse", action="store_true", help="Format LDAP attribute values for readability")
+    output.add_argument(
+        "-v", dest="print_results", action="store_true",
+        help="Print enumeration results to stdout as well as saving them",
+    )
+    output.add_argument(
+        "--data-file", default=".soapy_data", metavar="PATH",
+        help="Path to the saved results file (default: .soapy_data)",
+    )
+    saved_data = output.add_mutually_exclusive_group()
+    saved_data.add_argument(
+        "--show", action="store_true",
+        help="Print saved results in BOFHound-compatible LDAP format (offline)",
+    )
+    saved_data.add_argument(
+        "--clear", action="store_true",
+        help="Delete the saved results file (offline)",
+    )
 
-    # Computer management
-    writing.add_argument("--addcomputer", nargs='?', const='', action="store", metavar="MACHINE", help="Create a computer account in AD")
-    writing.add_argument("--computer-pass", action="store", metavar="pass", help="Password for the new computer account")
-    writing.add_argument("--ou", action="store", metavar="ou", help="DN of the OU where to create the computer")
-    writing.add_argument("--delete-computer", action="store", metavar="MACHINE", help="Delete an existing computer account")
-    writing.add_argument("--disable-account", action="store", metavar="MACHINE", help="Disable a computer account")
+    accounts = parser.add_argument_group("Account attributes")
+    accounts.add_argument("--account", metavar="ACCOUNT", help="Select the account for --spn, --asrep, or legacy --rbcd")
+    accounts.add_argument("--spn", metavar="SPN", help="Set a service principal name (requires --account)")
+    accounts.add_argument("--asrep", action="store_true", help="Disable Kerberos preauthentication (requires --account)")
+    accounts.add_argument(
+        "--remove", action="store_true",
+        help="Remove the SPN or legacy RBCD entry, or re-enable Kerberos preauthentication",
+    )
 
-    # Shadow Credentials options
-    writing.add_argument("--shadow-creds", action="store", metavar="ACTION",
-                       choices=['list', 'add', 'remove', 'clear', 'info'],
-                       help="Shadow Credentials action: list, add, remove, clear, info")
-    writing.add_argument("--shadow-target", action="store", metavar="TARGET",
-                       help="Target account for Shadow Credentials operation")
-    writing.add_argument("--device-id", action="store", metavar="ID",
-                       help="Device ID for remove/info actions")
-    writing.add_argument("--cert-filename", action="store", metavar="NAME",
-                       help="Filename for certificate export (add action)")
-    writing.add_argument("--cert-export", action="store", metavar="TYPE",
-                       choices=['PEM', 'PFX'], default='PFX',
-                       help="Export type: PEM or PFX (default: PFX)")
-    writing.add_argument("--cert-password", action="store", metavar="PASS",
-                       help="Password for PFX file (random if not set)")
+    delegation = parser.add_argument_group("Resource-based constrained delegation")
+    delegation.add_argument(
+        "--rbcd", metavar="ACTION",
+        help="Add or remove RBCD entries (requires --rbcd-source and --rbcd-target)",
+    )
+    delegation.add_argument("--rbcd-source", metavar="ACCOUNT", help="Select the account to grant or revoke access for")
+    delegation.add_argument("--rbcd-target", metavar="ACCOUNT", help="Select the account whose delegation settings change")
 
-    # DNS management options
-    writing.add_argument("--dns-add", action="store", metavar="FQDN", help="Add A record (FQDN). Requires --dns-ip")
-    writing.add_argument("--dns-modify", action="store", metavar="FQDN", help="Modify/replace A record (FQDN). Requires --dns-ip")
-    writing.add_argument("--dns-remove", action="store", metavar="FQDN", help="Remove A record (FQDN). Requires --dns-ip unless --ldapdelete")
-    writing.add_argument("--dns-tombstone", action="store", metavar="FQDN", help="Tombstone a dnsNode")
-    writing.add_argument("--dns-resurrect", action="store", metavar="FQDN", help="Resurrect a tombstoned dnsNode")
-    writing.add_argument("--dns-ip", action="store", metavar="IP", help="IP used with dns add/modify/remove")
-    writing.add_argument("--ldapdelete", action="store_true", help="Use delete on dnsNode object")
-    writing.add_argument("--allow-multiple", action="store_true", help="Allow multiple A records when adding")
-    writing.add_argument("--ttl", type=int, default=180, help="TTL for new A record (default 180)")
-    writing.add_argument("--tcp", action="store_true", help="Use DNS over TCP when fetching SOA serial")
+    computers = parser.add_argument_group("Computer accounts")
+    computers.add_argument(
+        "--addcomputer", nargs="?", const="", metavar="MACHINE",
+        help="Create a computer account (generates a name if omitted)",
+    )
+    computers.add_argument("--computer-pass", metavar="PASSWORD", help="Set the password for the new computer account")
+    computers.add_argument("--ou", metavar="DN", help="Set the destination OU for the new computer account")
+    computers.add_argument("--delete-computer", metavar="MACHINE", help="Delete an existing computer account")
+    computers.add_argument("--disable-account", metavar="MACHINE", help="Disable an existing computer account")
+
+    shadow = parser.add_argument_group("Shadow credentials")
+    shadow.add_argument(
+        "--shadow-creds", metavar="ACTION", choices=["list", "add", "remove", "clear", "info"],
+        help="Choose list, add, remove, clear, or info",
+    )
+    shadow.add_argument("--shadow-target", metavar="ACCOUNT", help="Select the account for the shadow credentials action")
+    shadow.add_argument("--device-id", metavar="ID", help="Select the credential for the remove or info action")
+    shadow.add_argument("--cert-filename", metavar="NAME", help="Set the certificate export filename for the add action")
+    shadow.add_argument(
+        "--cert-export", metavar="FORMAT", choices=["PEM", "PFX"], default="PFX",
+        help="Choose the certificate export format (PEM or PFX, default PFX)",
+    )
+    shadow.add_argument("--cert-password", metavar="PASSWORD", help="Set the PFX password (generated if omitted)")
+
+    dns = parser.add_argument_group("DNS records")
+    dns.add_argument("--dns-add", metavar="FQDN", help="Add an A record (requires --dns-ip)")
+    dns.add_argument("--dns-modify", metavar="FQDN", help="Replace an A record (requires --dns-ip)")
+    dns.add_argument("--dns-remove", metavar="FQDN", help="Remove an A record (requires --dns-ip unless using --ldapdelete)")
+    dns.add_argument("--dns-tombstone", metavar="FQDN", help="Tombstone a DNS node")
+    dns.add_argument("--dns-resurrect", metavar="FQDN", help="Restore a tombstoned DNS node")
+    dns.add_argument("--dns-ip", metavar="IP", help="Set the IPv4 address for --dns-add, --dns-modify, or --dns-remove")
+    dns.add_argument("--ldapdelete", action="store_true", help="Delete the entire DNS node with --dns-remove")
+    dns.add_argument("--allow-multiple", action="store_true", help="Allow multiple A records with --dns-add")
+    dns.add_argument("--ttl", type=int, default=180, help="TTL for a new A record in seconds (default 180)")
+    dns.add_argument("--tcp", action="store_true", help="Use TCP to look up the DNS SOA serial")
+
+    return parser
+
+
+def run_cli():
+    parser = _build_parser()
 
     if len(sys.argv) == 1:
         parser.print_help()
         sys.exit(1)
 
     options = parser.parse_args()
+
+    if options.clear:
+        try:
+            Path(options.data_file).unlink(missing_ok=True)
+        except OSError as error:
+            parser.exit(1, f"Unable to clear {options.data_file}: {error}\n")
+        print(f"Cleared {options.data_file}")
+        return
 
     if options.start_sid and options.end_sid:
         try:
@@ -801,10 +822,11 @@ github.com/jlevere
         logger.init(options.ts)
         try:
             objects, pages, invalid = ADWSConnect.print_soapy_data(
-                ".soapy_data", parse_values=options.parse
+                options.data_file, parse_values=options.parse,
+                exclude_attributes=options.exclude_attribute,
             )
         except OSError as error:
-            logging.critical("Unable to read .soapy_data: %s", error)
+            logging.critical("Unable to read %s: %s", options.data_file, error)
             raise SystemExit(1)
 
         logging.info(
@@ -1104,6 +1126,12 @@ github.com/jlevere
                 logging.critical("No operation specified. Use --help for available options.")
                 raise SystemExit()
 
+            attributes = None if options.filter is None else [attr.strip() for attr in options.filter.split(",")]
+            try:
+                attributes = ADWSConnect._select_attributes(attributes, options.exclude_attribute)
+            except ValueError as error:
+                parser.error(str(error))
+
             client = ADWSConnect.pull_client(
                 ip=remoteName,
                 domain=domain,
@@ -1115,11 +1143,6 @@ github.com/jlevere
                 if not current_query:
                     continue
 
-                if options.filter is not None:
-                    attributes: list = [x.strip() for x in options.filter.split(",")]
-                else:
-                    attributes = None
-                
                 if options.start_sid is not None:
                     sid_queries = ADWSConnect.sid_range_queries(
                         current_query, options.start_sid, options.end_sid
@@ -1167,10 +1190,12 @@ github.com/jlevere
                             attributes,
                             print_incrementally=False,
                             parse_values=options.parse,
-                            data_path=".soapy_data",
-                            print_results=False,
+                            data_path=options.data_file,
+                            print_results=options.print_results,
                             start_sid=chunk_start_sid,
                             end_sid=chunk_end_sid,
+                            include_sd_flags=not options.no_sdflags,
+                            exclude_attributes=options.exclude_attribute,
                         )
                     except ADWSReferralError as ref_err:
                         target_dc = ref_err.target_dc
@@ -1212,10 +1237,12 @@ github.com/jlevere
                             attributes,
                             print_incrementally=False,
                             parse_values=options.parse,
-                            data_path=".soapy_data",
-                            print_results=False,
+                            data_path=options.data_file,
+                            print_results=options.print_results,
                             start_sid=chunk_start_sid,
                             end_sid=chunk_end_sid,
+                            include_sd_flags=not options.no_sdflags,
+                            exclude_attributes=options.exclude_attribute,
                         )
 
     except Exception as e:
