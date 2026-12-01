@@ -32,6 +32,7 @@ from pyasn1.type.univ import noValue
 from .encoder.records.utils import Net7BitInteger
 
 KRB5_AP_REP = b"\x02\x00"
+_MAX_FRAME_DATA_SIZE = 63 * 1024  # Leave room for protection overhead within the 64 KiB frame limit.
 
 
 def hexdump(data, length=16):
@@ -347,13 +348,12 @@ class NNS:
         clearText, sig = self.seal(nns_signed_payload["cipherText"])
         return clearText
 
-    def sendall(self, data: bytes):
-        """Send to server in sealed NNS data packet via tcp socket.
+    def sendall(self, data: bytes) -> None:
+        """Send all data in sealed NegotiateStream frames."""
+        for offset in range(0, len(data), _MAX_FRAME_DATA_SIZE):
+            self._send_data_frame(data[offset : offset + _MAX_FRAME_DATA_SIZE])
 
-        Args:
-            data (bytes): utf-16le encoded payload data
-        """
-
+    def _send_data_frame(self, data: bytes) -> None:
         pkt = NNS_data()
 
         if self._auth_protocol == "kerberos":
